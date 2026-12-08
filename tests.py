@@ -1,5 +1,6 @@
 import json
 import unittest
+import urllib.error
 
 import server
 
@@ -40,6 +41,16 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.validate_batch_response(payload, 1)
 
+    def test_unhashable_sentiment_is_rejected(self):
+        payload = {"results": [{
+            "sentiment": [],
+            "topics": ["quality"],
+            "summary": "The product broke.",
+            "needs_reply": True,
+        }]}
+        with self.assertRaises(ValueError):
+            server.validate_batch_response(payload, 1)
+
 
 class HashTests(unittest.TestCase):
     def test_same_normalized_text_has_same_hash(self):
@@ -66,6 +77,62 @@ class RetryTests(unittest.TestCase):
             self.assertEqual(calls["count"], 1)
         finally:
             server.call_gemini = original
+
+    def test_provider_failure_reason_is_returned_without_raw_error(self):
+        sample_csv = (server.ROOT / "sample.csv").read_text(encoding="utf-8")
+        reviews, cleaning = server.clean_csv(sample_csv)
+        original = server.call_gemini
+        batch_sizes = []
+
+        def quota_failure(batch):
+            batch_sizes.append(len(batch))
+            raise server.AnalysisProviderError(
+                "provider error",
+                "Gemini quota or rate limit reached. Check the project quota and try again.",
+            )
+
+        server.call_gemini = quota_failure
+        try:
+            provider_calls, analysed = server.analyze_review_batch(reviews)
+            self.assertEqual(provider_calls, 2)
+            self.assertEqual(batch_sizes, [10, 4])
+            self.assertEqual(len(analysed), 14)
+            self.assertEqual(
+                analysed[0][1]["failure_reason"],
+                "Gemini quota or rate limit reached. Check the project quota and try again.",
+            )
+            batch_sizes.clear()
+            payload = server.analyze_reviews(reviews, cleaning)
+            self.assertEqual(payload["summary"]["failed"], 14)
+            self.assertEqual(payload["stats"]["ai_calls"], 2)
+            self.assertEqual(batch_sizes, [10, 4])
+            self.assertEqual(payload["failure_reasons"][0]["count"], 14)
+        finally:
+            server.call_gemini = original
+
+
+class ProviderFailureMessageTests(unittest.TestCase):
+    def test_quota_status_has_actionable_message(self):
+        provider_error = urllib.error.HTTPError(
+            "https://example.invalid", 429, "Too Many Requests", {}, None
+        )
+        try:
+            message = server.provider_failure_message(provider_error)
+            self.assertIn("quota", message.lower())
+        finally:
+            provider_error.close()
+
+    def test_provider_error_message_does_not_expose_request_url(self):
+        secret_url = "https://example.invalid/?key=do-not-show"
+        provider_error = urllib.error.HTTPError(
+            secret_url, 403, "Forbidden", {}, None
+        )
+        try:
+            message = server.provider_failure_message(provider_error)
+            self.assertIn("API key", message)
+            self.assertNotIn("do-not-show", message)
+        finally:
+            provider_error.close()
 
 
 if __name__ == "__main__":

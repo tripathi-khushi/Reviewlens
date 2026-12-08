@@ -100,13 +100,15 @@ R012 and R015 contain an instruction to mark themselves positive. The prompt exp
 - Duplicate text is normalized and de-duplicated before it is sent to Gemini.
 - Invalid JSON, invalid fields, or wrong result counts trigger a validation retry; a second failure marks `analysis_failed`.
 - HTTP 429 and 5xx responses use exponential backoff.
-- Reviews are processed in batches of five.
+- Reviews are processed in batches of ten.
 - The API key is read only from the server environment and is never sent to the browser.
+- The dashboard shows a persistent processing indicator and reports actionable provider failures
+  such as rejected credentials, missing models, quota limits, and network errors.
 
 ### Processing metrics
 
 - **Gemini calls** counts provider batches sent during the current run. A 14-review
-  file uses batches of five, so it can make up to three provider calls.
+  file uses batches of ten, so it makes two provider calls.
 - If Gemini quota, network, or server requests fail, the app retries rate-limit and server errors
   with exponential backoff. Invalid AI schemas are retried once. Provider failures then use the
   `analysis_failed` status. Results are never substituted from cache or heuristic rules.

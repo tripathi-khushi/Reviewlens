@@ -1,0 +1,16 @@
+ReviewLens Git History
+======================
+
+975e94b (HEAD -> main, origin/main) Finalize Gemini direct analysis and project setup
+3ca9fdf Add complete dashboard navigation and API setup guidance
+6ec8183 Redesign ReviewLens with editorial luxury UI
+cba1645 Clarify test coverage in the setup guide
+0203de0 Extend tests for prompt injection and cache hashing
+78636b8 Add dashboard and product-filter screenshots
+a5df352 Document setup, architecture and prompt safety
+9bf058f Add CSV, schema and retry automated tests
+cfc99f2 Add dashboard rendering and on-demand reply actions
+1ebc626 Style summary cards, insights and review table
+3cfe2e4 Create dashboard markup and filter controls
+fad3095 Implement CSV cleaning and local HTTP backend
+e43ec4b Add sample dataset and environment template

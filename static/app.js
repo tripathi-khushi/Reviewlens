@@ -1,5 +1,7 @@
 const $ = (id) => document.getElementById(id);
 let dashboardData = null;
+let processingTimer = null;
+let processingStartedAt = 0;
 
 function toast(message) {
   const node = $("toast");
@@ -8,21 +10,81 @@ function toast(message) {
   setTimeout(() => node.classList.remove("show"), 2600);
 }
 
-async function analyze(csv) {
+function showAnalysisNotice(title, detail, failed) {
+  const notice = $("analysisNotice");
+  $("analysisNoticeTitle").textContent = title;
+  $("analysisNoticeDetail").textContent = detail;
+  notice.classList.toggle("error", failed);
+  notice.classList.toggle("success", !failed);
+  notice.removeAttribute("hidden");
+}
+
+function setProcessing(active) {
+  const overlay = $("processingOverlay");
+  const controls = [$("uploadButton"), $("sampleButton"), $("csvFile")];
+  controls.forEach(control => { control.disabled = active; });
+
+  if (!active) {
+    overlay.setAttribute("hidden", "");
+    clearInterval(processingTimer);
+    processingTimer = null;
+    if ($("emptyState").hidden && $("dashboard").hidden) {
+      if (dashboardData) $("dashboard").removeAttribute("hidden");
+      else $("emptyState").removeAttribute("hidden");
+    }
+    return;
+  }
+
+  $("emptyState").setAttribute("hidden", "");
+  $("dashboard").setAttribute("hidden", "");
+  processingStartedAt = Date.now();
+  $("processingElapsed").textContent = "0 seconds elapsed";
+  $("processingMessage").textContent =
+    "Validating your CSV and analyzing reviews in batches. This may take a little while.";
+  overlay.removeAttribute("hidden");
+  processingTimer = setInterval(() => {
+    const seconds = Math.floor((Date.now() - processingStartedAt) / 1000);
+    $("processingElapsed").textContent = `${seconds} second${seconds === 1 ? "" : "s"} elapsed`;
+  }, 1000);
+}
+
+async function responseJson(response, failureMessage) {
   try {
-    toast("Analyzing reviews...");
+    return await response.json();
+  } catch {
+    throw new Error(`${failureMessage} (HTTP ${response.status})`);
+  }
+}
+
+async function analyze(csvInput) {
+  setProcessing(true);
+  $("analysisNotice").setAttribute("hidden", "");
+  try {
+    const csv = await csvInput;
+    $("processingMessage").textContent =
+      "Your reviews are being analyzed. Please keep this page open.";
     const response = await fetch("/api/analyze", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ csv }),
     });
-    const data = await response.json();
+    const data = await responseJson(response, "The server returned an unreadable response");
     if (!response.ok) throw new Error(data.error || "Analysis failed");
+    if (!data || !data.summary || !Array.isArray(data.reviews)) {
+      throw new Error("The server returned an incomplete analysis result.");
+    }
     dashboardData = data;
     render(data);
-    toast("Analysis complete");
+    const failed = data.summary.failed;
+    toast(failed ? `${failed} review${failed === 1 ? "" : "s"} failed` : "Analysis complete");
   } catch (error) {
-    toast(error.message);
+    const message = error instanceof TypeError
+      ? "Could not reach the ReviewLens server. Check your connection and try again."
+      : error instanceof Error ? error.message : "An unexpected error occurred.";
+    showAnalysisNotice("Analysis could not be completed", message, true);
+    toast(message);
+  } finally {
+    setProcessing(false);
   }
 }
 
@@ -34,6 +96,26 @@ function render(data) {
   $("emptyState").setAttribute("hidden", "");
   $("dashboard").removeAttribute("hidden");
   const s = data.summary;
+  const failures = data.failure_reasons || [];
+  if (s.failed) {
+    const details = failures.map(item =>
+      `${item.count} review${item.count === 1 ? "" : "s"}: ${item.message}`
+    ).join(" ");
+    const allFailed = s.total === 0;
+    showAnalysisNotice(
+      allFailed
+        ? `Analysis failed for all ${s.failed} reviews`
+        : `Analysis completed with ${s.failed} failed review${s.failed === 1 ? "" : "s"}`,
+      details || "Some reviews could not be analyzed. Check Gemini configuration and provider access.",
+      true
+    );
+  } else {
+    showAnalysisNotice(
+      "Analysis complete",
+      `${s.total} review${s.total === 1 ? "" : "s"} analyzed successfully.`,
+      false
+    );
+  }
   $("totalMetric").textContent = s.total;
   $("failedMetric").textContent = s.failed ? s.failed + " failed" : "all successful";
   $("positiveMetric").textContent = percent(s.positive, s.total);
@@ -121,13 +203,15 @@ function renderRows() {
 $("uploadButton").addEventListener("click", () => $("csvFile").click());
 $("csvFile").addEventListener("change", async event => {
   const file = event.target.files[0];
-  if (file) analyze(await file.text());
+  event.target.value = "";
+  if (file) analyze(file.text());
 });
-$("sampleButton").addEventListener("click", async () => {
+$("sampleButton").addEventListener("click", () => analyze((async () => {
   const response = await fetch("/api/sample");
-  const data = await response.json();
-  analyze(data.csv);
-});
+  const data = await responseJson(response, "Could not read the sample data response");
+  if (!response.ok) throw new Error(data.error || "Could not load sample data");
+  return data.csv;
+})()));
 $("emptySampleButton").addEventListener("click", () => $("sampleButton").click());
 function showHero() {
   $("dashboard").setAttribute("hidden", "");

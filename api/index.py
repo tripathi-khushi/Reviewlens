@@ -1,7 +1,6 @@
 import json
 import os
 import sys
-import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -11,12 +10,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from server import (
-    ALLOWED_SENTIMENTS,
-    analyze_review_batch,
+    analyze_reviews,
     clean_csv,
-    generate_suggestions,
-    rating_sentiment,
-    text_hash,
 )
 
 
@@ -66,51 +61,11 @@ def app(environ, start_response):
         except ValueError as exc:
             return json_response(start_response, 400, {"error": str(exc)})
 
-        start = time.perf_counter()
-        ai_calls, analysed_pairs = analyze_review_batch(cleaned)
-        results = []
-        for review, analysis in analysed_pairs:
-            if "analysis_failed" in analysis:
-                analysis = {"analysis_failed": True}
-            results.append({
-                **review,
-                "analysis": analysis,
-                "sentiment": analysis.get("sentiment") if "sentiment" in analysis else None,
-                "topics": analysis.get("topics") if "topics" in analysis else [],
-                "summary": analysis.get("summary") if "summary" in analysis else "Analysis failed",
-                "needs_reply": analysis.get("needs_reply", False),
-            })
-
-        analyzed = [review for review in results if "analysis_failed" not in review["analysis"]]
-        failed = len(results) - len(analyzed)
-        total = len(analyzed)
-        counts = {
-            sentiment: sum(review["sentiment"] == sentiment for review in analyzed)
-            for sentiment in ALLOWED_SENTIMENTS
-        }
-        complaints, praises = generate_suggestions(analyzed)
-        rated = [review for review in analyzed if review["rating"] is not None]
-        agreed = sum(rating_sentiment(review["rating"]) == review["sentiment"] for review in rated)
-
-        return json_response(start_response, 200, {
-            "summary": {
-                "total": total,
-                "positive": counts["positive"],
-                "neutral": counts["neutral"],
-                "negative": counts["negative"],
-                "needs_reply": sum(review["needs_reply"] for review in analyzed),
-                "failed": failed,
-                "agreement": round(agreed * 100 / len(rated)) if rated else None,
-            },
-            "cleaning": cleaning,
-            "complaints": complaints,
-            "praises": praises,
-            "reviews": results,
-            "stats": {
-                "ai_calls": ai_calls,
-                "processing_ms": round((time.perf_counter() - start) * 1000),
-            },
-        })
+        return json_response(
+            start_response,
+            200,
+            analyze_reviews(cleaned, cleaning),
+        )
 
     if method == "POST" and path == "/api/reply":
         try:

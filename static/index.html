@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ReviewLens</title>
-  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/app.css?v=20261207-1">
 </head>
 <body>
   <div class="utility-bar">
@@ -26,6 +26,10 @@
     </div>
   </header>
   <main>
+    <section id="analysisNotice" class="analysis-notice" hidden role="status" aria-live="polite">
+      <strong id="analysisNoticeTitle"></strong>
+      <p id="analysisNoticeDetail"></p>
+    </section>
     <section id="emptyState" class="empty">
       <div class="empty-copy">
         <p class="eyebrow">Customer intelligence / 2026</p>
@@ -107,7 +111,16 @@
       </section>
     </div>
   </main>
+  <div id="processingOverlay" class="processing-overlay" hidden role="status" aria-live="polite">
+    <div class="processing-card">
+      <span class="processing-spinner" aria-hidden="true"></span>
+      <p class="eyebrow">ReviewLens / Live analysis</p>
+      <h2>Processing your reviews</h2>
+      <p id="processingMessage">Validating your CSV and analyzing reviews in batches.</p>
+      <small id="processingElapsed">0 seconds elapsed</small>
+    </div>
+  </div>
   <div id="toast" role="status"></div>
-  <script src="/app.js"></script>
+  <script src="/app.js?v=20261207-1"></script>
 </body>
 </html>

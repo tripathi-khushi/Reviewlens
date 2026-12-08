@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-BATCH_SIZE = 5
+BATCH_SIZE = 10
 ALLOWED_SENTIMENTS = {"positive", "neutral", "negative"}
 ALLOWED_TOPICS = {"quality", "delivery", "price", "packaging", "support", "size_fit", "other"}
 
@@ -98,7 +98,7 @@ def validate_batch_response(payload, expected_count):
     for item in results:
         if not isinstance(item, dict) or set(item) != {"sentiment", "topics", "summary", "needs_reply"}:
             raise ValueError("Invalid result fields")
-        if item["sentiment"] not in ALLOWED_SENTIMENTS:
+        if not isinstance(item["sentiment"], str) or item["sentiment"] not in ALLOWED_SENTIMENTS:
             raise ValueError("Invalid sentiment")
         topics = item["topics"]
         if not isinstance(topics, list) or not topics or any(
@@ -118,10 +118,37 @@ def validate_batch_response(payload, expected_count):
     return validated
 
 
+class AnalysisProviderError(RuntimeError):
+    def __init__(self, message, public_message):
+        super().__init__(message)
+        self.public_message = public_message
+
+
+def provider_failure_message(error):
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code in {401, 403}:
+            return "Gemini rejected the API key or access. Check the key and its model permissions."
+        if error.code == 404:
+            return "The configured Gemini model was not found. Check GEMINI_MODEL."
+        if error.code == 429:
+            return "Gemini quota or rate limit reached. Check the project quota and try again."
+        if error.code == 400:
+            return "Gemini rejected the request. Check the configured model and request compatibility."
+        if error.code >= 500:
+            return "Gemini is temporarily unavailable. Try again later."
+        return f"Gemini rejected the request (HTTP {error.code}). Check the API key and model settings."
+    if isinstance(error, (urllib.error.URLError, TimeoutError)):
+        return "Could not reach Gemini. Check the server's network connection and try again."
+    return "Gemini returned an invalid response. Verify model access and request compatibility."
+
+
 def call_gemini(reviews):
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured")
+        raise AnalysisProviderError(
+            "GEMINI_API_KEY is not configured",
+            "The server is missing GEMINI_API_KEY. Configure it and restart the server.",
+        )
 
     model = os.getenv("GEMINI_MODEL", "gemini-3-flash-preview")
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
@@ -161,11 +188,14 @@ def call_gemini(reviews):
             last_error = exc
             if exc.code not in {429, 500, 502, 503, 504}:
                 break
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, ValueError) as exc:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
             last_error = exc
         if attempt < 2:
             time.sleep(2 ** attempt)
-    raise RuntimeError(f"AI batch failed: {last_error}")
+    raise AnalysisProviderError(
+        "AI batch failed",
+        provider_failure_message(last_error),
+    ) from last_error
 
 
 def analyze_review_batch(reviews):
@@ -176,10 +206,75 @@ def analyze_review_batch(reviews):
         provider_calls += 1
         try:
             batch_results = call_gemini(batch)
-        except RuntimeError:
-            batch_results = [{"analysis_failed": True} for _ in batch]
+        except RuntimeError as exc:
+            reason = (
+                exc.public_message
+                if isinstance(exc, AnalysisProviderError)
+                else "Gemini analysis failed. Verify model access and server configuration."
+            )
+            batch_results = [
+                {"analysis_failed": True, "failure_reason": reason}
+                for _ in batch
+            ]
         analysed.extend(zip(batch, batch_results))
     return provider_calls, analysed
+
+
+def analyze_reviews(cleaned, cleaning):
+    start = time.perf_counter()
+    ai_calls, analysed_pairs = analyze_review_batch(cleaned)
+    results = []
+    for review, analysis in analysed_pairs:
+        result = {
+            **review,
+            "analysis": analysis,
+            "sentiment": analysis.get("sentiment"),
+            "topics": analysis.get("topics", []),
+            "summary": analysis.get("summary", "Analysis failed"),
+            "needs_reply": analysis.get("needs_reply", False),
+        }
+        if "analysis_failed" in analysis:
+            result["failure_reason"] = analysis["failure_reason"]
+        results.append(result)
+
+    analyzed = [review for review in results if "analysis_failed" not in review["analysis"]]
+    failed = len(results) - len(analyzed)
+    counts = {
+        sentiment: sum(r["sentiment"] == sentiment for r in analyzed)
+        for sentiment in ALLOWED_SENTIMENTS
+    }
+    complaints, praises = generate_suggestions(analyzed)
+    rated = [r for r in analyzed if r["rating"] is not None]
+    agreed = sum(rating_sentiment(r["rating"]) == r["sentiment"] for r in rated)
+    failure_reasons = {}
+    for review in results:
+        reason = review.get("failure_reason")
+        if reason:
+            failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
+
+    return {
+        "summary": {
+            "total": len(analyzed),
+            "positive": counts["positive"],
+            "neutral": counts["neutral"],
+            "negative": counts["negative"],
+            "needs_reply": sum(r["needs_reply"] for r in analyzed),
+            "failed": failed,
+            "agreement": round(agreed * 100 / len(rated)) if rated else None,
+        },
+        "cleaning": cleaning,
+        "complaints": complaints,
+        "praises": praises,
+        "reviews": results,
+        "failure_reasons": [
+            {"message": message, "count": count}
+            for message, count in failure_reasons.items()
+        ],
+        "stats": {
+            "ai_calls": ai_calls,
+            "processing_ms": round((time.perf_counter() - start) * 1000),
+        },
+    }
 
 
 def rating_sentiment(rating):
@@ -231,6 +326,11 @@ class ReviewHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(STATIC), **kwargs)
 
+    def end_headers(self):
+        if urlparse(self.path).path in {"/", "/index.html", "/app.js", "/app.css"}:
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def send_json(self, status, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
@@ -271,49 +371,7 @@ class ReviewHandler(SimpleHTTPRequestHandler):
                 self.send_json(400, {"error": str(exc)})
                 return
 
-            start = time.perf_counter()
-            ai_calls, analysed_pairs = analyze_review_batch(cleaned)
-            results = []
-            for review, analysis in analysed_pairs:
-                if "analysis_failed" in analysis:
-                    analysis = {"analysis_failed": True}
-                results.append({
-                    **review,
-                    "analysis": analysis,
-                    "sentiment": analysis.get("sentiment") if "sentiment" in analysis else None,
-                    "topics": analysis.get("topics") if "topics" in analysis else [],
-                    "summary": analysis.get("summary") if "summary" in analysis else "Analysis failed",
-                    "needs_reply": analysis.get("needs_reply", False),
-                })
-
-            analyzed = [review for review in results if "analysis_failed" not in review["analysis"]]
-            failed = len(results) - len(analyzed)
-            total = len(analyzed)
-            counts = {sentiment: sum(r["sentiment"] == sentiment for r in analyzed) for sentiment in ALLOWED_SENTIMENTS}
-            complaints, praises = generate_suggestions(analyzed)
-            rated = [r for r in analyzed if r["rating"] is not None]
-            agreed = sum(rating_sentiment(r["rating"]) == r["sentiment"] for r in rated)
-            agreement = round(agreed * 100 / len(rated)) if rated else None
-            payload = {
-                "summary": {
-                    "total": total,
-                    "positive": counts["positive"],
-                    "neutral": counts["neutral"],
-                    "negative": counts["negative"],
-                    "needs_reply": sum(r["needs_reply"] for r in analyzed),
-                    "failed": failed,
-                    "agreement": agreement,
-                },
-                "cleaning": cleaning,
-                "complaints": complaints,
-                "praises": praises,
-                "reviews": results,
-                "stats": {
-                    "ai_calls": ai_calls,
-                    "processing_ms": round((time.perf_counter() - start) * 1000),
-                },
-            }
-            self.send_json(200, payload)
+            self.send_json(200, analyze_reviews(cleaned, cleaning))
             return
 
         if path == "/api/reply":
